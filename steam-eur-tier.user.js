@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Steam 欧元档位计算器
 // @namespace    https://github.com/Chtholly-NS/userscripts
-// @version      0.5.1
+// @version      0.5.2
 // @description  Steam 市场物品页欧元档位计算器：输入打算挂的人民币价格，看它在欧元区是哪一档、档顶多少。汇率用 Steam 自身价格校准，12 小时缓存
 // @author       Chtholly-NS
 // @match        https://steamcommunity.com/market/listings/*
@@ -92,8 +92,8 @@
         `¥${v.toFixed(2)} 在欧元区是 <b>€${(cents / 100).toFixed(2)}</b> 档<br>` +
         `这一档的 ¥ 范围：¥${lo.toFixed(2)} ~ ¥${hi.toFixed(2)}<br>` +
         (v < hi ? `挂到档顶 ¥${hi.toFixed(2)}，欧元区同价，多拿 ¥${(hi - v).toFixed(2)}<br>` : `已在档顶<br>`) +
-        `降一档：挂 ¥${hiDown.toFixed(2)} 以下（€${((cents - 1) / 100).toFixed(2)} 档）<br>` +
-        `升一档：挂 ¥${loUp.toFixed(2)} 起（€${((cents + 1) / 100).toFixed(2)} 档）`;
+        `降一档：挂 ≤ ¥${hiDown.toFixed(2)}（€${((cents - 1) / 100).toFixed(2)} 档）<br>` +
+        `升一档：挂 ≥ ¥${loUp.toFixed(2)}（€${((cents + 1) / 100).toFixed(2)} 档）`;
     };
   }
 
