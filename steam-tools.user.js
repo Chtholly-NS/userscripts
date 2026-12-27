@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Steam 工具箱
 // @namespace    https://github.com/Chtholly-NS/userscripts
-// @version      2.0.14
+// @version      2.0.15
 // @description  市场页挂刀计算器（到手价/比例/欧元档）、库存页市场跳转按钮、市场页变体自动切换
 // @author       Chtholly-NS
 // @match        https://steamcommunity.com/market/listings/*
@@ -216,10 +216,15 @@
       const url = 'https://steamcommunity.com/market/priceoverview/'
         + `?appid=730&currency=${currency}&market_hash_name=${encodeURIComponent(marketHashName)}`;
       const response = await fetch(url, { credentials: 'same-origin', signal: controller.signal });
+      // 明确被限流/拦截就标记出来，校准循环立刻停，不再打后面两件物品。
+      if (response.status === 429 || response.status === 403) return { blocked: true };
       if (!response.ok) return null;
       const data = await response.json();
       if (!data || !data.success) return null;
-      return parseSteamPrice(data.median_price) ?? parseSteamPrice(data.lowest_price);
+      return {
+        median: parseSteamPrice(data.median_price),
+        lowest: parseSteamPrice(data.lowest_price),
+      };
     } catch {
       return null;
     } finally {
@@ -240,14 +245,19 @@
         fetchPriceOverview(item, 3),
         fetchPriceOverview(item, 1),
       ]);
-      if (cny && eur && !rates.eur) {
-        const rate = cny / eur;
-        if (rate > 3 && rate < 15) rates.eur = rate;
-      }
-      if (cny && usd && !rates.usd) {
-        const rate = cny / usd;
-        if (rate > 3 && rate < 15) rates.usd = rate;
-      }
+      if (cny?.blocked || eur?.blocked || usd?.blocked) break;
+      // 同一物品只用同一种价格算比值（优先最低价：同一批挂单的货币换算），
+      // 不拿一种货币的最低价去除另一种货币的中位价，那算出的不是汇率。
+      const rateOf = (a, b) => {
+        for (const key of ['lowest', 'median']) {
+          if (a?.[key] && b?.[key]) return a[key] / b[key];
+        }
+        return null;
+      };
+      const eurRate = rateOf(cny, eur);
+      if (eurRate && eurRate > 3 && eurRate < 15 && !rates.eur) rates.eur = eurRate;
+      const usdRate = rateOf(cny, usd);
+      if (usdRate && usdRate > 3 && usdRate < 15 && !rates.usd) rates.usd = usdRate;
       if (rates.eur && rates.usd) break;
     }
     if (rates.eur && rates.usd) {
@@ -439,30 +449,37 @@
       }
       const signature = parts.join('|');
       if (signature === lastSignature) return;
-      lastSignature = signature;
 
       const map = new Map();
       for (const { appid, assets } of inventoryContexts()) {
         for (const asset of Object.values(assets)) {
           const description = asset?.description;
-          if (!description?.name || !description?.market_hash_name) continue;
-          const { url, wearCn } = buildMarketUrl(appid, description);
-          const key = normalizeText(description.name);
-          const entries = map.get(key) || [];
-          if (!entries.some((entry) => entry.url === url && entry.wearCn === wearCn)) {
-            entries.push({ url, wearCn });
-          }
-          map.set(key, entries);
+          if (typeof description?.name !== 'string'
+            || typeof description?.market_hash_name !== 'string') continue;
+          try {
+            const { url, wearCn } = buildMarketUrl(appid, description);
+            const key = normalizeText(description.name);
+            const entries = map.get(key) || [];
+            if (!entries.some((entry) => entry.url === url && entry.wearCn === wearCn)) {
+              entries.push({ url, wearCn });
+            }
+            map.set(key, entries);
+          } catch { /* 单件坏数据只跳过自己，不拖垮整表 */ }
         }
       }
+      // 先提交新映射，再提交签名：建表中途出问题不会让旧映射被签名锁死。
       linksByName = map;
+      lastSignature = signature;
       syncButton();
     }
 
     function findDetailH1() {
       const candidates = [...document.querySelectorAll('h1')]
         .filter((h1) => normalizeText(h1.textContent) && isVisible(h1));
-      return candidates.find((h1) => h1.closest('[id^="iteminfo"]')) || candidates[0] || null;
+      const inItemInfo = candidates.find((h1) => h1.closest('[id^="iteminfo"]'));
+      if (inItemInfo) return inItemInfo;
+      // 页面上有详情容器却没有可见的容器内标题时不乱抓别的 h1，宁可暂时没按钮。
+      return document.querySelector('[id^="iteminfo"]') ? null : (candidates[0] || null);
     }
 
     function detailWearCn(h1) {
@@ -534,12 +551,22 @@
 
     // document-start 时库存数据和详情 DOM 都还没好：观察 DOM 变化即时跟随，
     // 再用低频轮询兜底数据加载（签名不变时只做计数，不重拼链接）。
-    new MutationObserver(scheduleSync).observe(document.documentElement, {
+    // 观察 document 而不是 documentElement：document-start 时后者可能还没建好。
+    new MutationObserver(scheduleSync).observe(document, {
       childList: true,
       subtree: true,
       characterData: true,
     });
-    setInterval(() => { scanData(); syncButton(); }, 500);
+    const bootAt = Date.now();
+    let warnedNoData = false;
+    setInterval(() => {
+      scanData();
+      syncButton();
+      if (!warnedNoData && !linksByName.size && Date.now() - bootAt > 10000) {
+        warnedNoData = true;
+        console.warn('[steam-tools] 10 秒内未读到库存数据，可能是页面内部结构变了');
+      }
+    }, 500);
     scanData();
     syncButton();
   }
@@ -620,7 +647,12 @@
       .filter((el) => !el.closest('#steam-tools-panel') && isVisible(el))
       .map((el) => ({ el, text: normalizeControlText(el.textContent) }))
       .filter(({ text }) => text && text.length < 40);
-    if (candidates.length <= 1) return candidates[0]?.el || null;
+    if (!candidates.length) return null;
+    if (candidates.length === 1) {
+      // 只有一个也核对文字：对不上目标/标题变体就不用，免得把排序之类的下拉当变体。
+      const { el, text } = candidates[0];
+      return text === targetVariant || text === titleVariant ? el : null;
+    }
     const scored = candidates.map(({ el, text }) => {
       const own = `${el.id} ${typeof el.className === 'string' ? el.className : ''}`.toLowerCase();
       const parent = el.parentElement
@@ -641,15 +673,19 @@
 
   // 当前物品信息从详情标题读：竖线前是类型，最后一对括号里是当前变体。
   function currentItemInfo(targetVariant) {
-    const titleEl = [...document.querySelectorAll('h1, h2, div, span')]
-      .find((el) => /[（(][^）)]+[）)]\s*$/.test(normalizeText(el.textContent))
-        && el.textContent.includes('|') && normalizeText(el.textContent).length < 80);
+    const looksLikeTitle = (el) => isVisible(el)
+      && /[（(][^）)]+[）)]\s*$/.test(normalizeText(el.textContent))
+      && el.textContent.includes('|') && normalizeText(el.textContent).length < 80;
+    // 先查 h1/h2，找不到再退到 div/span，避免每轮对全页大容器拼 textContent，
+    // 也避免隐藏的旧标题元素抢先被采用。
+    const titleEl = [...document.querySelectorAll('h1, h2')].find(looksLikeTitle)
+      || [...document.querySelectorAll('div, span')].find(looksLikeTitle);
     const raw = normalizeText(titleEl?.textContent || document.title || '');
     const name = raw.includes('::') ? raw.slice(raw.lastIndexOf('::') + 2).trim() : raw;
     // 详情标题还没渲染、只能读标签页标题时，格式对不上（无竖线或不以括号结尾）
     // 就当没读到，让下一轮再试，不拿不可信的标题判断已切到目标变体。
     if (!titleEl && !(/[|｜]/.test(name) && /[（(][^）)]+[）)]\s*$/.test(name))) {
-      return { type: null, variant: null };
+      return { type: null, variant: null, trusted: false };
     }
     const brackets = [...name.matchAll(/[（(]([^（）()]+)[）)]/g)];
     const titleVariant = brackets.length ? brackets[brackets.length - 1][1].trim() : null;
@@ -657,10 +693,13 @@
     return {
       type: name.match(/^(.+?)\s*[|｜]/)?.[1].trim() || null,
       variant: (combobox && normalizeControlText(combobox.textContent)) || titleVariant,
+      // 变体读自页面控件才算可信；只读到标题括号时可能下拉还没渲染、默认值不同。
+      trusted: Boolean(combobox),
     };
   }
 
   function findVariantSelect(variant, currentVariant) {
+    const matches = [];
     for (const select of document.querySelectorAll('select')) {
       if (select.closest('#steam-tools-panel') || !isVisible(select)) continue;
       const options = [...select.options];
@@ -670,9 +709,10 @@
         && !options.some((option) => normalizeControlText(option.textContent) === currentVariant)) {
         continue;
       }
-      return { select, target };
+      matches.push({ select, target });
     }
-    return null;
+    // 多个 select 都像变体控件时不猜，宁可走自定义下拉路径。
+    return matches.length === 1 ? matches[0] : null;
   }
 
   let variantSwitchStarted = false;
@@ -684,10 +724,14 @@
     const targetVariant = params.get('variant')?.trim() || null;
     const targetType = params.get('type')?.trim() || null;
     if (!targetVariant && !targetType) return;
+    // 哈希是链接带进来的，不许驱动点击购买/取消之类的动作按钮。
+    const actionWords = /购买|买入|取消|移除|出售|上架|确认|buy|purchase|cancel|remove|sell|confirm/i;
+    if (actionWords.test([targetVariant, targetType].filter(Boolean).join(' '))) return;
 
     const startedAt = Date.now();
     let typeHandled = !targetType;
     let typeClickedAt = 0;
+    let typeTabClicked = false;
     let dropdownTrigger = null;
     let dropdownOpenedAt = 0;
     let dropdownOpens = 0;
@@ -719,6 +763,7 @@
       if (finished) return;
       const now = Date.now();
       if (now - startedAt > 12000) {
+        console.warn('[steam-tools] 变体切换超时放弃', { targetType, targetVariant, variantClicks, dropdownOpens });
         cleanup();
         return;
       }
@@ -734,6 +779,7 @@
             typeHandled = true;
             if (!isActiveControl(tab)) {
               typeClickedAt = now;
+              typeTabClicked = true;
               tab.click();
               return;
             }
@@ -751,15 +797,24 @@
       // 类型刚点完，等页面把内容换过来再动下拉框。
       if (typeClickedAt && now - typeClickedAt < 300 && info.type !== targetType) return;
 
-      if (!targetVariant || info.variant === targetVariant) {
-        cleanup();
+      // 点过类型标签就等标题类型真的对上再继续；变体只读到标题括号时
+      // 多等几秒确认下拉渲染出来，不因为标题先显示目标颜色就过早收工。
+      const typeOk = !targetType || !typeTabClicked || !info.type || info.type === targetType;
+      if (!targetVariant) {
+        if (typeOk) cleanup();
         return;
       }
+      if (info.variant === targetVariant) {
+        if (typeOk && (info.trusted || now - startedAt > 3000)) cleanup();
+        return;
+      }
+      if (!typeOk) return;
 
       // 刚点过变体选项，等标题更新确认；没切过去才重试，总共最多点三次。
       if (variantClickedAt) {
         if (now - variantClickedAt < 2000) return;
         if (variantClicks >= 3) {
+          console.warn('[steam-tools] 变体切换点满三次仍未生效', { targetType, targetVariant });
           cleanup();
           return;
         }
@@ -779,7 +834,7 @@
 
       if (dropdownTrigger && !dropdownTrigger.isConnected) dropdownTrigger = null;
       if (!dropdownTrigger) {
-        if (!info.variant) return;
+        if (!info.variant || dropdownOpens >= 3) return;
         const trigger = findControl(info.variant, 'trigger');
         if (!trigger) return;
         dropdownTrigger = trigger;
@@ -805,7 +860,7 @@
       }
     }
 
-    observer.observe(document.documentElement, { childList: true, subtree: true });
+    observer.observe(document, { childList: true, subtree: true });
     attempt();
   }
 
