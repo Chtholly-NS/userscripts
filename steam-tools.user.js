@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Steam 工具箱
 // @namespace    https://github.com/Chtholly-NS/userscripts
-// @version      2.0.15
+// @version      2.0.16
 // @description  市场页挂刀计算器（到手价/比例/欧元档）、库存页市场跳转按钮、市场页变体自动切换
 // @author       Chtholly-NS
 // @match        https://steamcommunity.com/market/listings/*
@@ -366,6 +366,8 @@
         setField('status', '');
       } else if (fx.eur) {
         setField('status', '美元汇率未取到，手续费保底按 ¥0.07');
+      } else if (fx.usd) {
+        setField('status', '欧元汇率未取到，欧元档暂不可用');
       } else {
         setField('status', '汇率校准失败，请稍后刷新页面重试');
       }
@@ -455,7 +457,8 @@
         for (const asset of Object.values(assets)) {
           const description = asset?.description;
           if (typeof description?.name !== 'string'
-            || typeof description?.market_hash_name !== 'string') continue;
+            || typeof description?.market_hash_name !== 'string'
+            || !description.market_hash_name.trim()) continue;
           try {
             const { url, wearCn } = buildMarketUrl(appid, description);
             const key = normalizeText(description.name);
@@ -470,7 +473,7 @@
       // 先提交新映射，再提交签名：建表中途出问题不会让旧映射被签名锁死。
       linksByName = map;
       lastSignature = signature;
-      syncButton();
+      safeSyncButton();
     }
 
     function findDetailH1() {
@@ -540,12 +543,24 @@
       }
     }
 
+    let warnedSyncError = false;
+    function safeSyncButton() {
+      try {
+        syncButton();
+      } catch (error) {
+        if (!warnedSyncError) {
+          warnedSyncError = true;
+          console.warn('[steam-tools] 库存按钮同步失败', error);
+        }
+      }
+    }
+
     function scheduleSync() {
       if (syncScheduled) return;
       syncScheduled = true;
       queueMicrotask(() => {
         syncScheduled = false;
-        syncButton();
+        safeSyncButton();
       });
     }
 
@@ -559,16 +574,24 @@
     });
     const bootAt = Date.now();
     let warnedNoData = false;
+    let warnedScanError = false;
     setInterval(() => {
-      scanData();
-      syncButton();
+      try {
+        scanData();
+      } catch (error) {
+        if (!warnedScanError) {
+          warnedScanError = true;
+          console.warn('[steam-tools] 库存数据扫描失败', error);
+        }
+      }
+      safeSyncButton();
       if (!warnedNoData && !linksByName.size && Date.now() - bootAt > 10000) {
         warnedNoData = true;
         console.warn('[steam-tools] 10 秒内未读到库存数据，可能是页面内部结构变了');
       }
     }, 500);
     scanData();
-    syncButton();
+    safeSyncButton();
   }
 
   /* ---------- 功能三：市场页变体自动切换 ---------- */
@@ -632,11 +655,15 @@
     if (el.getAttribute('aria-selected') === 'true') return true;
     const current = el.getAttribute('aria-current');
     if (current && current !== 'false') return true;
-    const pattern = /(?:^|[\s_-])(active|selected|current)(?:$|[\s_-])/i;
+    // 按分隔符和驼峰边界拆词再比对：activeTab/tabActive 认得出，
+    // inactive 拆不出 active，不会被误判成已激活。
+    const hasStateWord = (className) => className.split(/[\s_-]+/)
+      .flatMap((part) => part.split(/(?<=[a-z0-9])(?=[A-Z])/))
+      .some((word) => /^(active|selected|current)$/i.test(word));
     const own = typeof el.className === 'string' ? el.className : '';
     const parent = el.parentElement && typeof el.parentElement.className === 'string'
       ? el.parentElement.className : '';
-    return pattern.test(own) || pattern.test(parent);
+    return hasStateWord(own) || hasStateWord(parent);
   }
 
   // 从页面所有 combobox 里挑变体下拉框，不拿第一个：Steam 以后在别处加下拉框
@@ -675,7 +702,7 @@
   function currentItemInfo(targetVariant) {
     const looksLikeTitle = (el) => isVisible(el)
       && /[（(][^）)]+[）)]\s*$/.test(normalizeText(el.textContent))
-      && el.textContent.includes('|') && normalizeText(el.textContent).length < 80;
+      && /[|｜]/.test(el.textContent) && normalizeText(el.textContent).length < 80;
     // 先查 h1/h2，找不到再退到 div/span，避免每轮对全页大容器拼 textContent，
     // 也避免隐藏的旧标题元素抢先被采用。
     const titleEl = [...document.querySelectorAll('h1, h2')].find(looksLikeTitle)
@@ -725,12 +752,13 @@
     const targetType = params.get('type')?.trim() || null;
     if (!targetVariant && !targetType) return;
     // 哈希是链接带进来的，不许驱动点击购买/取消之类的动作按钮。
-    const actionWords = /购买|买入|取消|移除|出售|上架|确认|buy|purchase|cancel|remove|sell|confirm/i;
+    const actionWords = /购买|买入|取消|移除|出售|上架|确认|支付|结账|购物车|\b(?:buy|purchase|cancel|remove|sell|confirm|checkout|pay|cart)\b/i;
     if (actionWords.test([targetVariant, targetType].filter(Boolean).join(' '))) return;
 
     const startedAt = Date.now();
     let typeHandled = !targetType;
     let typeClickedAt = 0;
+    let typeClicks = 0;
     let typeTabClicked = false;
     let dropdownTrigger = null;
     let dropdownOpenedAt = 0;
@@ -741,7 +769,18 @@
     let finished = false;
 
     const observer = new MutationObserver(scheduleAttempt);
-    const interval = setInterval(attempt, 200);
+    const interval = setInterval(safeAttempt, 200);
+    let warnedAttemptError = false;
+    function safeAttempt() {
+      try {
+        attempt();
+      } catch (error) {
+        if (!warnedAttemptError) {
+          warnedAttemptError = true;
+          console.warn('[steam-tools] 变体切换出错', error);
+        }
+      }
+    }
 
     function cleanup() {
       if (finished) return;
@@ -755,32 +794,41 @@
       if (finished || attemptTimer) return;
       attemptTimer = setTimeout(() => {
         attemptTimer = null;
-        attempt();
+        safeAttempt();
       }, 50);
     }
 
     function attempt() {
       if (finished) return;
       const now = Date.now();
+      const info = currentItemInfo(targetVariant);
       if (now - startedAt > 12000) {
-        console.warn('[steam-tools] 变体切换超时放弃', { targetType, targetVariant, variantClicks, dropdownOpens });
+        const typeDone = !targetType || info.type === targetType;
+        const variantDone = !targetVariant || info.variant === targetVariant;
+        if (!(typeDone && variantDone)) {
+          console.warn('[steam-tools] 变体切换超时放弃', { targetType, targetVariant, variantClicks, dropdownOpens });
+        }
         cleanup();
         return;
       }
-      const info = currentItemInfo(targetVariant);
 
-      // 第一步：类型标签。已是目标类型或标签已激活就不点；点也只点一次。
+      // 第一步：类型标签。已是目标类型或标签已激活就不点；
+      // 点了没切过去就隔一秒重试，最多三次，不一次点漏卡到超时。
       if (!typeHandled) {
         if (info.type === targetType) {
           typeHandled = true;
         } else {
           const tab = findControl(targetType, 'tab');
           if (tab) {
-            typeHandled = true;
-            if (!isActiveControl(tab)) {
+            if (isActiveControl(tab)) {
+              typeHandled = true;
+            } else if (typeClicks < 3 && (!typeClickedAt || now - typeClickedAt >= 1000)) {
               typeClickedAt = now;
+              typeClicks += 1;
               typeTabClicked = true;
               tab.click();
+              return;
+            } else {
               return;
             }
           } else if (now - startedAt > 4000
@@ -797,15 +845,15 @@
       // 类型刚点完，等页面把内容换过来再动下拉框。
       if (typeClickedAt && now - typeClickedAt < 300 && info.type !== targetType) return;
 
-      // 点过类型标签就等标题类型真的对上再继续；变体只读到标题括号时
-      // 多等几秒确认下拉渲染出来，不因为标题先显示目标颜色就过早收工。
-      const typeOk = !targetType || !typeTabClicked || !info.type || info.type === targetType;
+      // 点过类型标签就等标题类型真的对上再继续，标题暂时读不到也不放行；
+      // 变体只读到标题括号时不收工，等下拉渲染出来读到可信值再说。
+      const typeOk = !targetType || !typeTabClicked || info.type === targetType;
       if (!targetVariant) {
         if (typeOk) cleanup();
         return;
       }
       if (info.variant === targetVariant) {
-        if (typeOk && (info.trusted || now - startedAt > 3000)) cleanup();
+        if (typeOk && info.trusted) cleanup();
         return;
       }
       if (!typeOk) return;
@@ -861,7 +909,7 @@
     }
 
     observer.observe(document, { childList: true, subtree: true });
-    attempt();
+    safeAttempt();
   }
 
   /* ---------- 按页面启用 ---------- */
