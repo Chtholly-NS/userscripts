@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Steam 工具箱
 // @namespace    https://github.com/Chtholly-NS/userscripts
-// @version      2.0.13
+// @version      2.0.14
 // @description  市场页挂刀计算器（到手价/比例/欧元档）、库存页市场跳转按钮、市场页变体自动切换
 // @author       Chtholly-NS
 // @match        https://steamcommunity.com/market/listings/*
@@ -418,13 +418,24 @@
     let syncScheduled = false;
 
     // 数据签名变了才重拼全部链接（进库存、切换游戏标签页加载新库存时）。
+    // 签名带每件物品 ID 与名称的滚动哈希指纹：数量不变但物品换了（包括同款换一件）
+    // 也能测出来，不会留着旧链接映射。
     function scanData() {
       const parts = [];
       for (const { appid, contextid, assets } of inventoryContexts()) {
-        const list = Object.values(assets);
-        const described = list.reduce(
-          (count, asset) => count + (asset?.description?.market_hash_name ? 1 : 0), 0);
-        parts.push(`${appid}:${contextid}:${list.length}:${described}`);
+        const entries = Object.entries(assets);
+        let described = 0;
+        let fingerprint = 0;
+        for (const [assetKey, asset] of entries) {
+          const description = asset?.description;
+          if (description?.market_hash_name) described += 1;
+          const identity = `${asset?.id || asset?.assetid || assetKey}|`
+            + `${description?.market_hash_name || ''}|${description?.name || ''}`;
+          for (let i = 0; i < identity.length; i += 1) {
+            fingerprint = ((fingerprint * 31) + identity.charCodeAt(i)) >>> 0;
+          }
+        }
+        parts.push(`${appid}:${contextid}:${entries.length}:${described}:${fingerprint.toString(36)}`);
       }
       const signature = parts.join('|');
       if (signature === lastSignature) return;
@@ -601,19 +612,51 @@
     return pattern.test(own) || pattern.test(parent);
   }
 
+  // 从页面所有 combobox 里挑变体下拉框，不拿第一个：Steam 以后在别处加下拉框
+  // （语言、排序等）也不会读错。只有一个时直接用；多个时按文字与目标/标题变体
+  // 是否对得上、控件特征打分，分不出高下就返回 null，退回读标题括号，不猜。
+  function pickVariantCombobox(titleVariant, targetVariant) {
+    const candidates = [...document.querySelectorAll('[role="combobox"]')]
+      .filter((el) => !el.closest('#steam-tools-panel') && isVisible(el))
+      .map((el) => ({ el, text: normalizeControlText(el.textContent) }))
+      .filter(({ text }) => text && text.length < 40);
+    if (candidates.length <= 1) return candidates[0]?.el || null;
+    const scored = candidates.map(({ el, text }) => {
+      const own = `${el.id} ${typeof el.className === 'string' ? el.className : ''}`.toLowerCase();
+      const parent = el.parentElement
+        ? `${el.parentElement.id} ${typeof el.parentElement.className === 'string' ? el.parentElement.className : ''}`.toLowerCase()
+        : '';
+      let score = 0;
+      if (targetVariant && text === targetVariant) score += 100;
+      if (titleVariant && text === titleVariant) score += 80;
+      if (/variant|dropdown|select/.test(own)) score += 40;
+      if (/variant|dropdown|select/.test(parent)) score += 25;
+      if (el.hasAttribute('aria-haspopup')) score += 20;
+      if (el.hasAttribute('aria-expanded')) score += 10;
+      return { el, score };
+    }).sort((a, b) => b.score - a.score);
+    if (scored[0].score <= 0 || scored[0].score === scored[1].score) return null;
+    return scored[0].el;
+  }
+
   // 当前物品信息从详情标题读：竖线前是类型，最后一对括号里是当前变体。
-  function currentItemInfo() {
+  function currentItemInfo(targetVariant) {
     const titleEl = [...document.querySelectorAll('h1, h2, div, span')]
       .find((el) => /[（(][^）)]+[）)]\s*$/.test(normalizeText(el.textContent))
         && el.textContent.includes('|') && normalizeText(el.textContent).length < 80);
     const raw = normalizeText(titleEl?.textContent || document.title || '');
     const name = raw.includes('::') ? raw.slice(raw.lastIndexOf('::') + 2).trim() : raw;
+    // 详情标题还没渲染、只能读标签页标题时，格式对不上（无竖线或不以括号结尾）
+    // 就当没读到，让下一轮再试，不拿不可信的标题判断已切到目标变体。
+    if (!titleEl && !(/[|｜]/.test(name) && /[（(][^）)]+[）)]\s*$/.test(name))) {
+      return { type: null, variant: null };
+    }
     const brackets = [...name.matchAll(/[（(]([^（）()]+)[）)]/g)];
-    const combobox = document.querySelector('[role="combobox"]');
+    const titleVariant = brackets.length ? brackets[brackets.length - 1][1].trim() : null;
+    const combobox = pickVariantCombobox(titleVariant, targetVariant);
     return {
       type: name.match(/^(.+?)\s*[|｜]/)?.[1].trim() || null,
-      variant: (combobox && normalizeControlText(combobox.textContent))
-        || (brackets.length ? brackets[brackets.length - 1][1].trim() : null),
+      variant: (combobox && normalizeControlText(combobox.textContent)) || titleVariant,
     };
   }
 
@@ -679,7 +722,7 @@
         cleanup();
         return;
       }
-      const info = currentItemInfo();
+      const info = currentItemInfo(targetVariant);
 
       // 第一步：类型标签。已是目标类型或标签已激活就不点；点也只点一次。
       if (!typeHandled) {
@@ -768,14 +811,24 @@
 
   /* ---------- 按页面启用 ---------- */
 
+  // 每个功能单独隔离：一个出错只停它自己，不连累其他功能，控制台留警告方便排查。
+  function safeInit(name, init) {
+    try {
+      init();
+    } catch (error) {
+      console.warn(`[steam-tools] ${name} 初始化失败`, error);
+    }
+  }
+
   if (isMarketPage) {
-    initVariantSwitch();
+    safeInit('变体自动切换', initVariantSwitch);
     if (document.readyState === 'loading') {
-      document.addEventListener('DOMContentLoaded', initCalculator, { once: true });
+      document.addEventListener('DOMContentLoaded',
+        () => safeInit('挂刀计算器', initCalculator), { once: true });
     } else {
-      initCalculator();
+      safeInit('挂刀计算器', initCalculator);
     }
   } else if (isInventoryPage) {
-    initInventoryButton();
+    safeInit('库存市场按钮', initInventoryButton);
   }
 })();
