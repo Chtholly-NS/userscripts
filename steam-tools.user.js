@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Steam 工具箱
 // @namespace    https://github.com/Chtholly-NS/userscripts
-// @version      2.0.16
-// @description  市场页挂刀计算器（到手价/比例/欧元档）、库存页市场跳转按钮、市场页变体自动切换
+// @version      2.0.17
+// @description  市场页挂刀计算器（到手价/比例）、库存页市场跳转按钮、市场页变体自动切换
 // @author       Chtholly-NS
 // @match        https://steamcommunity.com/market/listings/*
 // @match        https://steamcommunity.com/profiles/*/inventory*
@@ -41,7 +41,6 @@
     return `${sign}${symbol}${value}`;
   }
   const formatYuan = (cents) => formatMoney(cents, '¥');
-  const formatEuro = (cents) => formatMoney(cents, '€');
 
   function isVisible(el) {
     if (!el || !el.isConnected) return false;
@@ -162,15 +161,6 @@
     return Number.isSafeInteger(cents) && cents > 0 ? cents : null;
   }
 
-  // 欧元档：人民币分 ÷ (¥/€) 四舍五入到欧分；
-  // 本档人民币范围 = 换算后恰好落入该欧分的区间，两端都含。
-  function computeTier(priceCents, rateEur) {
-    const euroCents = Math.round(priceCents / rateEur);
-    const lowCents = Math.max(0, Math.ceil((euroCents - 0.5) * rateEur - 1e-9));
-    const highCents = Math.max(lowCents, Math.ceil((euroCents + 0.5) * rateEur - 1e-9) - 1);
-    return { euroCents, lowCents, highCents };
-  }
-
   // 到手价：两笔手续费都按到手价算（Steam 5%、CS2 10%），各自向下取整到分，
   // 每笔保底 0.01 美元（按校准的 ¥/$ 换算成人民币分，拿不到汇率时保底 7 分）。
   // 到手价是满足「到手 + 两笔费 ≤ 挂价」的最大值，二分查找。
@@ -195,15 +185,15 @@
     return { netCents: lo, steamFee, csFee, feasible: true };
   }
 
-  /* ---------- 功能一：市场页欧元档位计算器 ---------- */
+  /* ---------- 功能一：市场页挂刀计算器 ---------- */
 
   function readFxCache() {
     try {
       const cached = JSON.parse(localStorage.getItem(FX_CACHE_KEY) || 'null');
       const age = cached ? Date.now() - cached.ts : NaN;
       if (!(age >= 0 && age <= FX_CACHE_TTL_MS)) return null;
-      if (!(cached.eur > 3 && cached.eur < 15 && cached.usd > 3 && cached.usd < 15)) return null;
-      return { eur: cached.eur, usd: cached.usd };
+      if (!(cached.usd > 3 && cached.usd < 15)) return null;
+      return { usd: cached.usd };
     } catch {
       return null;
     }
@@ -232,20 +222,18 @@
     }
   }
 
-  // 用高价物品的三种货币价反推 Steam 自己的换算汇率；备选物品依次试，
-  // 欧元、美元汇率都拿到就停。只拿到欧元汇率也能用（美元保底按 7 分），
-  // 但不写缓存，下次打开页面再试着补齐。
+  // 用高价物品的人民币/美元价反推 Steam 自己的换算汇率（算手续费保底用）；
+  // 备选物品依次试，拿到就停。拿不到不写缓存，下次打开页面再试。
   async function calibrateFx() {
     const cached = readFxCache();
     if (cached) return cached;
-    const rates = { eur: null, usd: null };
+    const rates = { usd: null };
     for (const item of CALIBRATION_ITEMS) {
-      const [cny, eur, usd] = await Promise.all([
+      const [cny, usd] = await Promise.all([
         fetchPriceOverview(item, 23),
-        fetchPriceOverview(item, 3),
         fetchPriceOverview(item, 1),
       ]);
-      if (cny?.blocked || eur?.blocked || usd?.blocked) break;
+      if (cny?.blocked || usd?.blocked) break;
       // 同一物品只用同一种价格算比值（优先最低价：同一批挂单的货币换算），
       // 不拿一种货币的最低价去除另一种货币的中位价，那算出的不是汇率。
       const rateOf = (a, b) => {
@@ -254,13 +242,11 @@
         }
         return null;
       };
-      const eurRate = rateOf(cny, eur);
-      if (eurRate && eurRate > 3 && eurRate < 15 && !rates.eur) rates.eur = eurRate;
       const usdRate = rateOf(cny, usd);
       if (usdRate && usdRate > 3 && usdRate < 15 && !rates.usd) rates.usd = usdRate;
-      if (rates.eur && rates.usd) break;
+      if (rates.usd) break;
     }
-    if (rates.eur && rates.usd) {
+    if (rates.usd) {
       try {
         localStorage.setItem(FX_CACHE_KEY, JSON.stringify({ ts: Date.now(), ...rates }));
       } catch { /* 存不进缓存不影响本次使用 */ }
@@ -299,8 +285,6 @@
           <div class="st-big" data-field="ratio">—</div>
         </div>
       </div>
-      <div class="st-divider"></div>
-      <div class="st-row"><span>欧元档</span><span data-field="tier">—</span></div>
       <div class="st-status" data-field="status">汇率校准中…</div>
     `;
     document.body.appendChild(panel);
@@ -316,7 +300,7 @@
       if (fields[name].textContent !== text) fields[name].textContent = text;
     };
 
-    let fx = { eur: null, usd: null };
+    let fx = { usd: null };
 
     // 比例颜色：<0.75 好、<0.85 一般、≤1 差、>1 显示「亏麻了！」。
     function ratioClass(ratio) {
@@ -333,7 +317,6 @@
         setField('net', '—');
         setField('ratio', '—');
         fields.ratioBox.className = 'st-ratio';
-        setField('tier', '—');
         setField('fees', '');
         return;
       }
@@ -350,26 +333,16 @@
       setField('fees', net.feasible
         ? `手续费 ${formatYuan(net.steamFee + net.csFee)}`
         : `保底手续费 ${formatYuan(net.steamFee + net.csFee)}（超过挂价）`);
-      if (!fx.eur) {
-        setField('tier', '—');
-        return;
-      }
-      const tier = computeTier(priceCents, fx.eur);
-      setField('tier', `${formatEuro(tier.euroCents)}（${formatYuan(tier.lowCents)}–${formatYuan(tier.highCents)}）`);
     }
 
     input.addEventListener('input', update);
     buyInput.addEventListener('input', update);
     calibrateFx().then((rates) => {
       fx = rates;
-      if (fx.eur && fx.usd) {
+      if (fx.usd) {
         setField('status', '');
-      } else if (fx.eur) {
-        setField('status', '美元汇率未取到，手续费保底按 ¥0.07');
-      } else if (fx.usd) {
-        setField('status', '欧元汇率未取到，欧元档暂不可用');
       } else {
-        setField('status', '汇率校准失败，请稍后刷新页面重试');
+        setField('status', '美元汇率未取到，手续费保底按 ¥0.07');
       }
       update();
     }).catch(() => {
