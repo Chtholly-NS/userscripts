@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Steam 工具箱
 // @namespace    https://github.com/Chtholly-NS/userscripts
-// @version      2.0.17
+// @version      2.0.18
 // @description  市场页挂刀计算器（到手价/比例）、库存页市场跳转按钮、市场页变体自动切换
 // @author       Chtholly-NS
 // @match        https://steamcommunity.com/market/listings/*
@@ -108,7 +108,8 @@
       #steam-tools-panel .st-row > span:last-child {
         text-align: right; color: #fff; font-variant-numeric: tabular-nums;
       }
-      #steam-tools-panel .st-status { margin-top: 9px; font-size: 12px; color: #8f98a3; min-height: 18px; }
+      #steam-tools-panel .st-status { margin-top: 9px; font-size: 12px; color: #8f98a3; }
+      #steam-tools-panel .st-status:empty { display: none; }
       a.steam-tools-market-btn {
         display: inline-block !important; width: fit-content !important; margin: 4px 0 8px; padding: 2px 14px;
         border-radius: 2px; text-decoration: none; font-size: 12px; line-height: 1.8;
