@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Steam 工具箱
 // @namespace    https://github.com/Chtholly-NS/userscripts
-// @version      2.0.20
+// @version      2.0.22
 // @description  市场页挂刀计算器（到手价/比例）、库存页市场跳转按钮、市场页变体自动切换
 // @author       Chtholly-NS
 // @match        https://steamcommunity.com/market/listings/*
@@ -255,10 +255,8 @@
     return rates;
   }
 
-  let panelHiddenByUser = false;
-
   function initCalculator() {
-    if (!document.body || panelHiddenByUser || document.getElementById('steam-tools-panel')) return;
+    if (!document.body || document.getElementById('steam-tools-panel')) return;
     ensureStyle();
     const panel = document.createElement('div');
     panel.id = 'steam-tools-panel';
@@ -292,7 +290,6 @@
     `;
     document.body.appendChild(panel);
     panel.querySelector('.st-hide').addEventListener('click', () => {
-      panelHiddenByUser = true;
       panel.style.display = 'none';
     });
 
@@ -908,31 +905,6 @@
     } else {
       safeInit('挂刀计算器', initCalculator);
     }
-    // 新版市场页是前端渲染，挂载/站内跳转时会把面板节点清掉且不刷新页面；
-    // 面板没了就补回来（用户点隐藏的不补）。
-    let panelCheckTimer = null;
-    const ensurePanel = () => {
-      if (panelHiddenByUser) return;
-      const panel = document.getElementById('steam-tools-panel');
-      if (!panel) {
-        safeInit('挂刀计算器', initCalculator);
-      } else if (!panel.isConnected) {
-        panel.remove();
-        safeInit('挂刀计算器', initCalculator);
-      } else if (getComputedStyle(panel).display === 'none') {
-        panel.style.setProperty('display', 'block', 'important');
-      }
-    };
-    const panelObserver = new MutationObserver(() => {
-      if (panelCheckTimer) return;
-      panelCheckTimer = setTimeout(() => {
-        panelCheckTimer = null;
-        ensurePanel();
-      }, 300);
-    });
-    panelObserver.observe(document.documentElement, { childList: true, subtree: true });
-    // 兜底轮询：偶发面板被清但 MutationObserver 没触发/被节流时，1 秒内补回。
-    setInterval(ensurePanel, 1000);
   } else if (isInventoryPage) {
     safeInit('库存市场按钮', initInventoryButton);
   }
